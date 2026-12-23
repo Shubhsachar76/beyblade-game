@@ -15,12 +15,18 @@ canvas{display:block}
 h1{margin:0;font-size:44px;color:#ffd23f}
 p{margin:0;font-size:13px;line-height:1.7;max-width:30ch}
 button{font:18px Bungee,Impact,sans-serif;background:#ffd23f;color:#171a4a;border:0;padding:16px 24px;border-radius:40px}
+input{font:18px Bungee,sans-serif;width:6em;text-align:center;padding:12px;border-radius:12px;border:0;text-transform:uppercase}
+#turn{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#171a4a;font-size:22px;text-align:center;padding:32px;z-index:5}
+@media (orientation:portrait) and (pointer:coarse){#turn{display:flex}}
+@media (max-height:500px){#menu{gap:8px;padding:8px}h1{font-size:28px}button{padding:10px 18px;font-size:15px}input{padding:8px}}
 </style>
 </head>
 <body>
+<div id="turn">Turn your phone sideways. Switch auto-rotate on if it stays upright.</div>
 <div id="hud"><div class="bar">You<i id="a"></i></div><div class="bar r">Rival<i id="b"></i></div></div>
-<div id="menu"><h1 id="t">Spin Clash</h1><p id="m">Tilt your phone to steer. Hit fast to drain the rival’s spin. Drag or use arrow keys if tilt isn’t available.</p><button id="go">Let it rip</button></div>
+<div id="menu"><h1 id="t">Spin Clash</h1><p id="m">Tilt your phone to steer. Hit fast to drain the rival’s spin. Drag or use arrow keys if tilt isn’t available.</p><button id="go">Play vs bot</button><button id="make">Create room</button><div><input id="code" maxlength="4" placeholder="code"> <button id="join">Join</button></div></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
 <script>
 const R=10, ren=new THREE.WebGLRenderer({antialias:true});
 ren.setPixelRatio(Math.min(devicePixelRatio,2));
@@ -80,15 +86,79 @@ addEventListener('pointermove',e=>{if(drag){tx=clamp((e.clientX-drag.x)/60);tz=c
 ['pointerup','pointercancel'].forEach(n=>addEventListener(n,()=>{if(drag){drag=null;tx=tz=0;}}));
 
 const $=id=>document.getElementById(id);
-$('go').onclick=async()=>{
+let peer,conn,role='bot',remote={x:0,z:0},sent=0;
+const send=d=>{if(role!=='bot'&&conn&&conn.open) conn.send(d);};
+const say=m=>$('m').textContent=m;
+const show=(id,on)=>$(id).style.display=on?'':'none';
+async function arm(){
   audio();
-  try{
-    const D=window.DeviceOrientationEvent;
-    if(D&&D.requestPermission) await D.requestPermission();
-  }catch(e){}
+  if(matchMedia('(pointer:coarse)').matches){
+    try{await document.documentElement.requestFullscreen(); await screen.orientation.lock('landscape');}catch(e){}
+  }
+  try{const D=window.DeviceOrientationEvent; if(D&&D.requestPermission) await D.requestPermission();}catch(e){}
   base=null; addEventListener('deviceorientation',orient);
-  audio(); tone('sawtooth',80,700,.5,.3);
-  reset(); playing=true; endT=0; me.mesh.visible=foe.mesh.visible=true; $('menu').style.display='none';
+}
+function start(){
+  tone('sawtooth',80,700,.5,.3);
+  reset(); playing=true; endT=0; base=null; remote={x:0,z:0};
+  me.mesh.visible=foe.mesh.visible=true; $('menu').style.display='none';
+  const g=role==='guest';
+  $('a').parentNode.firstChild.textContent=g?'Rival':'You';
+  $('b').parentNode.firstChild.textContent=g?'You':'Rival';
+}
+function hitFx(x,z,hit){
+  burst(x,height(Math.hypot(x,z))+1,z,0xffd23f,Math.min(30,6+hit*2|0),9,.16,.5);
+  tone('square',900+Math.random()*600,200,.15,Math.min(.3,.08+hit*.02));
+  crash(5000,.12,Math.min(.5,.1+hit*.03));
+  shake=Math.min(.8,hit*.05); cheer(Math.min(.7,hit*.04));
+}
+function finish(hostWon){
+  playing=false; endT=1.8;
+  explode(hostWon?foe:me,hostWon?0xff4d6d:0x19e3d2); lastCheer=0; cheer(1);
+  $('t').textContent=hostWon===(role!=='guest')?'You win':'You lose';
+}
+function wire(c){
+  conn=c;
+  c.on('open',()=>{
+    show('make',0); show('join',0); show('code',0);
+    if(role==='host'){say('Friend joined. You are blue.'); show('go',1); $('go').textContent='Let it rip';}
+    else say('Connected. You are red. Waiting for host to start.');
+  });
+  c.on('data',d=>{
+    if(d.t==='in'){remote={x:clamp(+d.x||0),z:clamp(+d.z||0)};}
+    else if(role!=='guest') return;
+    else if(d.t==='start') start();
+    else if(d.t==='s'){Object.assign(me,d.a);Object.assign(foe,d.b);}
+    else if(d.t==='hit') hitFx(d.x,d.z,d.hit);
+    else if(d.t==='wall') wallFx(d.x,d.z,d.v);
+    else if(d.t==='end') finish(d.w);
+  });
+  c.on('close',()=>{playing=false;$('menu').style.display='flex';$('t').textContent='Disconnected';say('Reload the page to play again.');show('go',0);});
+}
+function net(id){
+  if(!window.Peer){say('Online play failed to load. Check your internet.');return null;}
+  const p=new Peer(id);
+  p.on('error',e=>{say('Connection problem ('+e.type+'). Reload and try again.');});
+  return p;
+}
+$('go').onclick=async()=>{
+  if(role==='host'){audio();send({t:'start'});start();await arm();return;}
+  await arm(); start();
+};
+$('make').onclick=async()=>{
+  await arm(); role='host';
+  const code=Math.random().toString(36).slice(2,6).toUpperCase().padEnd(4,'X');
+  show('go',0); show('make',0); show('join',0); show('code',0); say('Making room...');
+  peer=net('spinclash-'+code); if(!peer) return;
+  peer.on('open',()=>say('Room code: '+code+'. Send it to your friend and wait here.'));
+  peer.on('connection',c=>{if(conn){c.close();return;} wire(c);});
+};
+$('join').onclick=async()=>{
+  const code=$('code').value.trim().toUpperCase();
+  if(code.length!==4){say('Type the 4 letter room code first.');return;}
+  await arm(); role='guest'; show('go',0); say('Joining...');
+  peer=net(); if(!peer) return;
+  peer.on('open',()=>wire(peer.connect('spinclash-'+code)));
 };
 
 function move(t,ix,iz,dt){
@@ -99,7 +169,9 @@ function move(t,ix,iz,dt){
   const d=Math.hypot(t.x,t.z), max=R-1.3;
   if(d>max){
     const nx=t.x/d,nz=t.z/d,v=t.vx*nx+t.vz*nz;
-    if(v>0){t.vx-=1.7*v*nx;t.vz-=1.7*v*nz;t.spin-=v*.3;}
+    if(v>0){t.vx-=1.7*v*nx;t.vz-=1.7*v*nz;t.spin-=1+v*.9;
+      if(v>1.5){wallFx(nx*R,nz*R,v); send({t:'wall',x:nx*R,z:nz*R,v});}
+    }
     t.x=nx*max;t.z=nz*max;
   }
   t.spin=Math.max(0,t.spin-1.2*dt);
@@ -119,9 +191,7 @@ function clash(){
   if(time-lastHit>.12){
     lastHit=time;
     const x=(me.x+foe.x)/2,z=(me.z+foe.z)/2;
-    burst(x,height(Math.hypot(x,z))+1,z,0xffd23f,Math.min(30,6+hit*2|0),9,.16,.5);
-    tone('square',900+Math.random()*600,200,.15,Math.min(.3,.08+hit*.02));
-    crash(5000,.12,Math.min(.5,.1+hit*.03));
+    hitFx(x,z,hit); send({t:'hit',x,z,hit});
   }
   if(navigator.vibrate) navigator.vibrate(Math.min(80,hit*5));
 }
@@ -173,7 +243,47 @@ function explode(t,color){
   crash(900,1.6,.9); tone('sine',160,30,1.2,.9);
   if(navigator.vibrate) navigator.vibrate([150,60,250]);
 }
+const fans=[], fanGeo=new THREE.BoxGeometry(.55,.9,.55), headGeo=new THREE.SphereGeometry(.3,8,6);
+const cols=[0x19e3d2,0xff4d6d,0xffd23f,0xffffff,0x8f94ff];
+for(let row=0;row<3;row++){
+  const r=11.6+row*1.3, y=1.4+row*.8, n=50+row*6;
+  const step=new THREE.Mesh(new THREE.TorusGeometry(r,.3,6,80),mat(0x24276b)); step.rotation.x=Math.PI/2; step.position.y=y-.3; scene.add(step);
+  for(let i=0;i<n;i++){
+    const a=i/n*Math.PI*2, g=new THREE.Group(), m=mat(cols[(i*3+row)%5]);
+    const body=new THREE.Mesh(fanGeo,m), head=new THREE.Mesh(headGeo,m);
+    body.position.y=.45; head.position.y=1.15; g.add(body,head);
+    g.position.set(Math.cos(a)*r,y,Math.sin(a)*r); scene.add(g);
+    fans.push({g,y,p:Math.random()*7});
+  }
+}
+let hype=0,crowd,lastCheer=0,trailT=0;
+function cheer(power){
+  hype=Math.min(1,hype+power);
+  if(!AC||AC.currentTime-lastCheer<.5) return;
+  lastCheer=AC.currentTime;
+  const t=AC.currentTime,n=AC.createBufferSource(),f=AC.createBiquadFilter(),g=AC.createGain();
+  n.buffer=noise; n.loop=true; f.type='bandpass'; f.frequency.value=900; f.Q.value=.7;
+  g.gain.setValueAtTime(.001,t); g.gain.linearRampToValueAtTime(.5*power,t+.2); g.gain.exponentialRampToValueAtTime(.001,t+.6+power*2);
+  n.connect(f); f.connect(g); g.connect(AC.destination); n.start(t); n.stop(t+.7+power*2);
+  if(power>.5) [0,.12,.25].forEach((d,i)=>setTimeout(()=>tone('triangle',700+i*180,1100+i*200,.35,.08),d*1000));
+}
+function wallFx(x,z,v){
+  burst(x,height(R)+.6,z,0xff8833,Math.min(35,8+v*2|0),10,.2,.7);
+  tone('sine',220,50,.25,.5); crash(1800,.25,.4);
+  shake=Math.max(shake,Math.min(1,v*.07)); cheer(Math.min(.6,v*.05));
+}
 function effects(dt){
+  hype*=Math.pow(.3,dt);
+  if(AC&&playing&&!crowd){
+    crowd=AC.createBufferSource(); crowd.buffer=noise; crowd.loop=true;
+    const f=AC.createBiquadFilter(); f.type='bandpass'; f.frequency.value=500;
+    const g=AC.createGain(); g.gain.value=.05; crowd.connect(f); f.connect(g); g.connect(AC.destination); crowd.start();
+  }
+  fans.forEach(f=>f.g.position.y=f.y+Math.abs(Math.sin(time*(3+hype*9)+f.p))*(.08+hype*.7));
+  if(playing&&(trailT+=dt)>.05){
+    trailT=0;
+    [[me,0x19e3d2],[foe,0xff4d6d]].forEach(([t,c])=>burst(t.x,height(Math.hypot(t.x,t.z))+.2,t.z,c,1,.4,.25,.35));
+  }
   bits=bits.filter(b=>{
     b.life-=dt; b.vy-=25*dt;
     const p=b.m.position; p.x+=b.vx*dt; p.y+=b.vy*dt; p.z+=b.vz*dt;
@@ -188,7 +298,7 @@ function effects(dt){
   flash.intensity*=Math.pow(.02,dt);
   if(humGain){
     humGain.gain.value=playing?.04:0;
-    hum.frequency.value=50+me.spin*1.4;
+    hum.frequency.value=50+(role==='guest'?foe:me).spin*1.4;
   }
 }
 let last=performance.now(), time=0;
@@ -196,21 +306,32 @@ function loop(now){
   const dt=Math.min(.033,(now-last)/1000); last=now; time+=dt;
   if(playing){
     const kx=(keys.ArrowRight||0)-(keys.ArrowLeft||0), kz=(keys.ArrowDown||0)-(keys.ArrowUp||0);
-    move(me,kx||tx,kz||tz,dt);
-    const dx=me.x-foe.x,dz=me.z-foe.z,d=Math.hypot(dx,dz)||1;
-    const s=Math.sin(time*1.3)>-.2?.6:-.3;
-    move(foe,dx/d*s,dz/d*s,dt);
-    clash();
-    if(me.spin<=0||foe.spin<=0){
-      playing=false; endT=1.8;
-      const win=me.spin>foe.spin;
-      explode(win?foe:me,win?0xff4d6d:0x19e3d2);
-      $('t').textContent=win?'You win':'You lose';
+    const ix=kx||tx, iz=kz||tz;
+    if(role==='guest'){
+      if(now-sent>33){sent=now;send({t:'in',x:ix,z:iz});}
+    }else{
+      move(me,ix,iz,dt);
+      if(role==='host') move(foe,remote.x,remote.z,dt);
+      else{
+        const dx=me.x-foe.x,dz=me.z-foe.z,d=Math.hypot(dx,dz)||1;
+        const k=Math.sin(time*1.3)>-.2?.6:-.3;
+        move(foe,dx/d*k,dz/d*k,dt);
+      }
+      clash();
+      if(role==='host'&&now-sent>33){
+        sent=now;
+        const pick=t=>({x:t.x,z:t.z,spin:t.spin});
+        send({t:'s',a:pick(me),b:pick(foe)});
+      }
+      if(me.spin<=0||foe.spin<=0){
+        const w=me.spin>foe.spin; send({t:'end',w}); finish(w);
+      }
     }
   }
   if(endT>0&&(endT-=dt)<=0){
     $('menu').style.display='flex';
-    $('m').textContent='Faster hits do more damage.'; $('go').textContent='Rematch';
+    say(role==='guest'?'Waiting for host to start a rematch.':'Faster hits do more damage.');
+    $('go').textContent='Rematch';
   }
   effects(dt);
   [me,foe].forEach(t=>{
